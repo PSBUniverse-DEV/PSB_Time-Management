@@ -413,7 +413,7 @@ function useLogsPage(initialData, permissions) {
   const refreshHoursTarget = useCallback(async () => {
     try {
       const data = await loadCurrentUserHoursTarget();
-      if (data.status === "load-error") return false;
+      if (data.status !== "ok") return false;
       setWeeklyHoursTarget(Number(data.weeklyHoursTarget) || 40);
       setHasHoursTarget(Boolean(data.hasHoursTarget));
       setSchedule(data.schedule ?? null);
@@ -454,6 +454,7 @@ function useLogsPage(initialData, permissions) {
     }
     let cancelled = false;
     setWeekLoading(true);
+    setWeekLogs([]);
     loadTimeTrackerData(toDateStr(weekRange.start), toDateStr(weekRange.end))
       .then((data) => {
         if (cancelled) return;
@@ -463,11 +464,25 @@ function useLogsPage(initialData, permissions) {
           window.location.reload();
           return;
         }
+        if (data.status === "load-error") {
+          setWeekLogs([]);
+          toastError("Unable to load this week's time logs. Please try again.", "Time Logs");
+          return;
+        }
+        if (data.status === "no-access") {
+          setWeekLogs([]);
+          setClockedIn(false);
+          setOpenLogId(null);
+          setLastClockIn(null);
+          return;
+        }
         setWeekLogs(data.logs || []);
       })
       .catch(() => {
-        if (!cancelled)
+        if (!cancelled) {
+          setWeekLogs([]);
           toastError("Unable to load this week's time logs.", "Time Logs");
+        }
       })
       .finally(() => {
         if (!cancelled) setWeekLoading(false);
@@ -552,6 +567,14 @@ function useLogsPage(initialData, permissions) {
       }
       if (data.status === "load-error") {
         toastError("Unable to refresh your time logs.", "Time Logs");
+        return;
+      }
+      if (data.status === "no-access") {
+        setWeekLogs([]);
+        setClockedIn(false);
+        setOpenLogId(null);
+        setLastClockIn(null);
+        toastError("You no longer have Time Tracker employee access.", "Time Logs");
         return;
       }
 
@@ -3700,6 +3723,24 @@ function LoadErrorScreen({ onRetry }) {
   );
 }
 
+function NoAccessScreen({ onRetry }) {
+  return (
+    <div className="tt-load-error">
+      <div className="tt-load-error-card">
+        <FontAwesomeIcon icon={faClock} className="tt-load-error-icon" />
+        <h2 className="tt-load-error-title">Time Tracker access required</h2>
+        <p className="tt-load-error-text">
+          Your account doesn&apos;t have Employee, Admin, or Timesheet Approver access.
+          Contact your admin if you think this is a mistake.
+        </p>
+        <button type="button" className="tt-load-error-btn" onClick={onRetry}>
+          Check access again
+        </button>
+      </div>
+    </div>
+  );
+}
+
 // ═══════════════════════════════════════════════════════════════
 // MANAGE TIME FOR… (admin acting for an employee)
 // ═══════════════════════════════════════════════════════════════
@@ -4121,9 +4162,8 @@ export default function TimeTrackerView({ initialData }) {
   const [roles, setRoles] = useState(initialData?.roles || []);
   const [orgRoles, setOrgRoles] = useState(initialData?.orgRoles || []);
 
-  // "ok" shows the Time Tracker, "load-error" shows the retry screen.
-  // The server sends "load-error" when the roles/hours-target read fails, and
-  // "no-session" never reaches here because the page redirects to login.
+  // The server sends "load-error" when required access, target, schedule, or
+  // log data cannot be loaded. "no-session" redirects before this component.
   const [loadStatus, setLoadStatus] = useState(
     initialData?.status === "load-error" ? "load-error" : "ok",
   );
@@ -4190,6 +4230,11 @@ export default function TimeTrackerView({ initialData }) {
       }
       setRoles(data.roles || []);
       setOrgRoles(data.orgRoles || []);
+      const nextPermissions = getTimeTrackerPermissions(data.roles || [], data.orgRoles || []);
+      if (!nextPermissions.canViewLogsTab && !nextPermissions.canViewApprovalsTab) {
+        setLoadStatus("no-access");
+        return;
+      }
       // Unlock Clock In at the same time as the tabs, not a moment later.
       await refreshHoursTarget();
       setLoadStatus("ok");
@@ -4224,6 +4269,10 @@ export default function TimeTrackerView({ initialData }) {
         if (cancelled || data.status === "load-error") return;
         setRoles(data.roles || []);
         setOrgRoles(data.orgRoles || []);
+        const nextPermissions = getTimeTrackerPermissions(data.roles || [], data.orgRoles || []);
+        if (!nextPermissions.canViewLogsTab && !nextPermissions.canViewApprovalsTab) {
+          setLoadStatus("no-access");
+        }
       })
       .catch(() => {});
     return () => {
@@ -4294,6 +4343,12 @@ export default function TimeTrackerView({ initialData }) {
   // here without breaking the Rules of Hooks.
   if (loadStatus === "load-error") {
     return <LoadErrorScreen onRetry={reloadAccess} />;
+  }
+  if (
+    loadStatus === "no-access" ||
+    (!permissions.canViewLogsTab && !permissions.canViewApprovalsTab)
+  ) {
+    return <NoAccessScreen onRetry={reloadAccess} />;
   }
 
   return (

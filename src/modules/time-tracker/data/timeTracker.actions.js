@@ -170,6 +170,12 @@ async function loadTimeTrackerRoles(supabase, userId) {
   };
 }
 
+async function hasTimeTrackerWorkAccess(supabase, userId) {
+  const { roles, orgRoles } = await loadTimeTrackerRoles(supabase, userId);
+  const permissions = getTimeTrackerPermissions(roles, orgRoles);
+  return permissions.isEmployee || permissions.isAdmin;
+}
+
 const DEFAULT_WEEKLY_HOURS_TARGET = 40;
 
 /**
@@ -259,29 +265,34 @@ const LOCKED_SUBMISSION_STATUSES = new Set(["pending", "approved"]);
 async function isWeekLocked(supabase, userId, clockInDate) {
   const weekStart = getMondayOfWeekStr(clockInDate);
 
-  const { data: submission } = await supabase
+  const { data: submission, error: submissionError } = await supabase
     .from("time_t_timesheetsubmissions")
     .select("submission_id")
     .eq("user_id", userId)
     .eq("week_start_date", weekStart)
     .maybeSingle();
 
+  if (submissionError) throw new Error(`submission lock lookup: ${describeError(submissionError)}`);
   if (!submission) return { locked: false, statusName: null };
 
-  const { data: instance } = await supabase
+  const { data: instance, error: instanceError } = await supabase
     .from("wfk_t_workflowinstance")
     .select("status_id")
     .eq("app_id", await getTimeTrackerAppId(supabase))
     .eq("document_id", submission.submission_id)
     .maybeSingle();
 
-  if (!instance?.status_id) return { locked: false, statusName: null };
+  if (instanceError) throw new Error(`workflow lock lookup: ${describeError(instanceError)}`);
+  if (!instance?.status_id) throw new Error("The submission has no workflow status; its lock cannot be verified.");
 
-  const { data: status } = await supabase
+  const { data: status, error: statusError } = await supabase
     .from("wfk_s_status")
     .select("status_name")
     .eq("status_id", instance.status_id)
     .maybeSingle();
+
+  if (statusError) throw new Error(`workflow status lookup: ${describeError(statusError)}`);
+  if (!status?.status_name) throw new Error("The workflow status could not be found; its lock cannot be verified.");
 
   const statusName = String(status?.status_name || "").trim();
   const locked = LOCKED_SUBMISSION_STATUSES.has(statusName.toLowerCase());
@@ -376,7 +387,8 @@ const EMPTY_DATA = {
  *                 sends the user to the login screen.
  *   "load-error" - signed in, but the database read failed. The page shows a
  *                 retry message.
- *   "ok"         - data loaded normally, even if the user simply has no roles.
+ *   "no-access"  - signed in, but the user has no Employee/Admin log access.
+ *   "ok"         - data loaded normally for an authorized Employee/Admin.
  */
 export async function loadTimeTrackerData(weekStartDate, weekEndDate) {
   const userId = await getSessionUserId();
@@ -390,6 +402,16 @@ export async function loadTimeTrackerData(weekStartDate, weekEndDate) {
   let roles, orgRoles, weeklyHoursTarget, hasHoursTarget, schedule;
   try {
     ({ roles, orgRoles } = await loadTimeTrackerRoles(supabase, userId));
+  } catch (err) {
+    console.error("loadTimeTrackerData:", userId, err.message);
+    return { ...EMPTY_DATA, status: "load-error" };
+  }
+
+  if (!getTimeTrackerPermissions(roles, orgRoles).canViewLogsTab) {
+    return { ...EMPTY_DATA, roles, orgRoles, status: "no-access" };
+  }
+
+  try {
     ({ weeklyHoursTarget, hasHoursTarget } = await loadHoursTargetInfo(supabase, userId));
     schedule = await loadUserScheduleModel(supabase, userId);
   } catch (err) {
@@ -418,6 +440,18 @@ export async function loadTimeTrackerData(weekStartDate, weekEndDate) {
     .maybeSingle();
 
   if (openLogError) console.error("loadTimeTrackerData openLog error:", describeError(openLogError));
+
+  if (logsError || openLogError) {
+    return {
+      ...EMPTY_DATA,
+      roles,
+      orgRoles,
+      weeklyHoursTarget,
+      hasHoursTarget,
+      schedule,
+      status: "load-error",
+    };
+  }
 
   return {
     logs: logs || [],
@@ -456,6 +490,16 @@ export async function loadCurrentUserHoursTarget() {
 
   try {
     const supabase = getSupabaseAdmin();
+    const { roles, orgRoles } = await loadTimeTrackerRoles(supabase, userId);
+    if (!getTimeTrackerPermissions(roles, orgRoles).canViewLogsTab) {
+      return {
+        weeklyHoursTarget: DEFAULT_WEEKLY_HOURS_TARGET,
+        hasHoursTarget: false,
+        schedule: null,
+        status: "no-access",
+      };
+    }
+
     // Both come from the same Setup screen, so refetching them together keeps
     // the Summary card and the Clock In gate in step after an Admin edits them.
     const [hoursResult, schedule] = await Promise.all([
@@ -485,6 +529,14 @@ export async function clockIn() {
   if (!userId) return { success: false, error: "Not authenticated." };
 
   const supabase = getSupabaseAdmin();
+  try {
+    if (!(await hasTimeTrackerWorkAccess(supabase, userId))) {
+      return { success: false, error: "You don't have Time Tracker employee access." };
+    }
+  } catch (err) {
+    console.error("clockIn permission error:", userId, err.message);
+    return { success: false, error: "Unable to verify your Time Tracker access. Please try again." };
+  }
 
   // The hours-target read now throws on a real database error rather than
   // pretending the target is missing, so it needs its own handling here.
@@ -506,13 +558,32 @@ export async function clockIn() {
   const now = new Date();
   const today = dateStrInTz(now, APP_TIMEZONE);
 
-  const { data: existingToday } = await supabase
+  const { data: openLogs, error: openLogsError } = await supabase
+    .from("time_t_logs")
+    .select("log_id")
+    .eq("user_id", userId)
+    .is("clock_out_time", null)
+    .limit(1);
+
+  if (openLogsError) {
+    console.error("clockIn open-session lookup error:", describeError(openLogsError));
+    return { success: false, error: "Unable to check for an open session. Please try again." };
+  }
+  if (openLogs?.length) {
+    return { success: false, error: "You already have an open session. Clock out before starting another." };
+  }
+
+  const { data: existingToday, error: existingTodayError } = await supabase
     .from("time_t_logs")
     .select("log_id, clock_out_time")
     .eq("user_id", userId)
     .eq("clock_in_date", today)
     .maybeSingle();
 
+  if (existingTodayError) {
+    console.error("clockIn daily-session lookup error:", describeError(existingTodayError));
+    return { success: false, error: "Unable to check today's sessions. Please try again." };
+  }
   if (existingToday) {
     return {
       success: false,
@@ -551,6 +622,14 @@ export async function clockOut(logId) {
   if (!userId) return { success: false, error: "Not authenticated." };
 
   const supabase = getSupabaseAdmin();
+  try {
+    if (!(await hasTimeTrackerWorkAccess(supabase, userId))) {
+      return { success: false, error: "You don't have Time Tracker employee access." };
+    }
+  } catch (err) {
+    console.error("clockOut permission error:", userId, err.message);
+    return { success: false, error: "Unable to verify your Time Tracker access. Please try again." };
+  }
 
   const { data: openLog, error: fetchError } = await supabase
     .from("time_t_logs")
@@ -675,6 +754,14 @@ async function resolveTimeSubject(targetUserId) {
 
   const supabase = getSupabaseAdmin();
   if (!targetUserId || String(targetUserId) === String(sessionUserId)) {
+    try {
+      if (!(await hasTimeTrackerWorkAccess(supabase, sessionUserId))) {
+        return { error: "You don't have Time Tracker employee access." };
+      }
+    } catch (err) {
+      console.error("resolveTimeSubject permission error:", sessionUserId, err.message);
+      return { error: "Unable to verify your Time Tracker access. Please try again." };
+    }
     return { userId: sessionUserId, actorId: sessionUserId, onBehalf: false, supabase };
   }
 
@@ -1484,12 +1571,35 @@ export async function saveTimeLogEntry({ logId, clockInDate, clockOutDate, clock
   if (!clockInDate) return { success: false, error: "Clock In date is required." };
   if (!clockInTime) return { success: false, error: "Clock In time is required." };
 
-  const { locked, statusName } = await isWeekLocked(supabase, userId, clockInDate);
-  if (locked) {
-    return {
-      success: false,
-      error: `This week's timesheet is ${statusName} and can no longer be edited.`,
-    };
+  const datesToCheck = new Set([clockInDate]);
+  if (logId) {
+    const { data: existingLog, error: existingLogError } = await supabase
+      .from("time_t_logs")
+      .select("log_id, clock_in_date")
+      .eq("log_id", logId)
+      .eq("user_id", userId)
+      .maybeSingle();
+
+    if (existingLogError || !existingLog) {
+      if (existingLogError) console.error("saveTimeLogEntry existing log error:", describeError(existingLogError));
+      return { success: false, error: "Unable to load the existing time entry. Please refresh and try again." };
+    }
+    datesToCheck.add(existingLog.clock_in_date);
+  }
+
+  try {
+    for (const date of datesToCheck) {
+      const { locked, statusName } = await isWeekLocked(supabase, userId, date);
+      if (locked) {
+        return {
+          success: false,
+          error: `This week's timesheet is ${statusName} and can no longer be edited.`,
+        };
+      }
+    }
+  } catch (err) {
+    console.error("saveTimeLogEntry lock check error:", err.message);
+    return { success: false, error: "Unable to verify whether this week is locked. Please try again." };
   }
 
   // The FK on edit_reason_id can't enforce the tag split by itself (it's a
@@ -1528,8 +1638,12 @@ export async function saveTimeLogEntry({ logId, clockInDate, clockOutDate, clock
     conflictQuery = conflictQuery.neq("log_id", logId);
   }
 
-  const { data: conflictRow } = await conflictQuery.maybeSingle();
+  const { data: conflictRow, error: conflictError } = await conflictQuery.maybeSingle();
 
+  if (conflictError) {
+    console.error("saveTimeLogEntry conflict check error:", describeError(conflictError));
+    return { success: false, error: "Unable to check for another entry on that date. Please try again." };
+  }
   if (conflictRow) {
     return { success: false, error: "Another session already exists for that Clock In date." };
   }
@@ -1659,7 +1773,13 @@ export async function recalculateWeekHours({ weekStartDate, targetUserId }) {
   const weekStart = getMondayOfWeekStr(weekStartDate);
   const weekEnd = addDaysStr(weekStart, 6);
 
-  const { locked } = await isWeekLocked(supabase, userId, weekStart);
+  let locked;
+  try {
+    ({ locked } = await isWeekLocked(supabase, userId, weekStart));
+  } catch (err) {
+    console.error("recalculateWeekHours lock check error:", err.message);
+    return { success: false, error: "Unable to verify this week's timesheet lock. No hours were changed." };
+  }
   if (locked) return { success: true, updated: 0, locked: true };
 
   const result = await applyCurrentScheduleToWeek(supabase, userId, weekStart, weekEnd);
@@ -1941,21 +2061,55 @@ export async function submitTimesheet({ weekStartDate, weekEndDate, remarks, tar
     storedRemarks = storedRemarks ? `${tag}\n${storedRemarks}` : tag;
   }
 
-  const { data: existingSubmission } = await supabase
+  const { data: existingSubmission, error: existingSubmissionError } = await supabase
     .from("time_t_timesheetsubmissions")
     .select("*")
     .eq("user_id", userId)
     .eq("week_start_date", weekStartDate)
     .maybeSingle();
 
+  if (existingSubmissionError) {
+    console.error("submitTimesheet existing submission error:", describeError(existingSubmissionError));
+    return { success: false, error: "Unable to check this week's submission status. Please try again." };
+  }
+
   if (existingSubmission) {
-    const { locked, statusName } = await isWeekLocked(supabase, userId, weekStartDate);
+    let locked;
+    let statusName;
+    try {
+      ({ locked, statusName } = await isWeekLocked(supabase, userId, weekStartDate));
+    } catch (err) {
+      console.error("submitTimesheet lock check error:", err.message);
+      return { success: false, error: "Unable to verify this week's timesheet lock. Please try again." };
+    }
     if (locked) {
       return {
         success: false,
         error: `This week's timesheet is already ${statusName} and doesn't need to be submitted again.`,
       };
     }
+  }
+
+  const { data: logsToSubmit, error: validationLogsError } = await supabase
+    .from("time_t_logs")
+    .select("log_id, clock_in_date, clock_in_time, clock_out_date, clock_out_time")
+    .eq("user_id", userId)
+    .gte("clock_in_date", weekStartDate)
+    .lte("clock_in_date", weekEndDate);
+
+  if (validationLogsError) {
+    console.error("submitTimesheet punch validation error:", describeError(validationLogsError));
+    return { success: false, error: "Unable to verify this week's clock entries. Nothing was submitted." };
+  }
+
+  const incompleteLog = (logsToSubmit || []).find(
+    (log) => !log.clock_in_date || !log.clock_in_time || !log.clock_out_date || !log.clock_out_time,
+  );
+  if (incompleteLog) {
+    return {
+      success: false,
+      error: `Every time entry needs both Clock In and Clock Out before submission. Complete the entry for ${incompleteLog.clock_in_date || "the affected date"} first.`,
+    };
   }
 
   // Submit with the employee's CURRENT schedule: re-apply it to this week's
@@ -1995,12 +2149,27 @@ export async function submitTimesheet({ weekStartDate, weekEndDate, remarks, tar
     return { success: false, error: "Unable to load the work schedule. Nothing was submitted." };
   }
 
-  const { data: logs } = await supabase
+  const { data: logs, error: logsError } = await supabase
     .from("time_t_logs")
-    .select("total_hours, overtime_hours")
+    .select("clock_in_date, clock_in_time, clock_out_date, clock_out_time, total_hours, overtime_hours")
     .eq("user_id", userId)
     .gte("clock_in_date", weekStartDate)
     .lte("clock_in_date", weekEndDate);
+
+  if (logsError) {
+    console.error("submitTimesheet totals error:", describeError(logsError));
+    return { success: false, error: "Unable to calculate this week's totals. Nothing was submitted." };
+  }
+
+  const incompleteAfterRecalculation = (logs || []).find(
+    (log) => !log.clock_in_date || !log.clock_in_time || !log.clock_out_date || !log.clock_out_time,
+  );
+  if (incompleteAfterRecalculation) {
+    return {
+      success: false,
+      error: `Every time entry needs both Clock In and Clock Out before submission. Complete the entry for ${incompleteAfterRecalculation.clock_in_date || "the affected date"} first.`,
+    };
+  }
 
   // Overtime is now per-log (time before the scheduled clock-in or after the
   // scheduled clock-out), not derived
@@ -2091,12 +2260,20 @@ export async function submitTimesheet({ weekStartDate, weekEndDate, remarks, tar
     submission = data;
   }
 
-  await supabase
+  const { error: logLinkError } = await supabase
     .from("time_t_logs")
     .update({ submission_id: submission.submission_id })
     .eq("user_id", userId)
     .gte("clock_in_date", weekStartDate)
     .lte("clock_in_date", weekEndDate);
+
+  if (logLinkError) {
+    console.error("submitTimesheet log-link error:", describeError(logLinkError));
+    return {
+      success: false,
+      error: "The timesheet was saved but its log entries could not be linked. Please retry or contact an admin.",
+    };
+  }
 
   const { data: existingInstance } = await supabase
     .from("wfk_t_workflowinstance")
@@ -2762,7 +2939,7 @@ export async function approveTimesheetStage(stageinstanceId, comments) {
 
   if (nextStage) {
     // Same row, advanced in place to the next stage — no new row inserted.
-    const { error: updateSiError } = await supabase
+    const { data: advancedRows, error: updateSiError } = await supabase
       .from("wfk_t_stageinstance")
       .update({
         wfs_id: nextStage.wfs_id,
@@ -2772,25 +2949,39 @@ export async function approveTimesheetStage(stageinstanceId, comments) {
         acted_by: null,
         is_active: true,
       })
-      .eq("stageinstance_id", stageinstanceId);
+      .eq("stageinstance_id", stageinstanceId)
+      .eq("instance_id", stageInstance.instance_id)
+      .eq("wfs_id", stageInstance.wfs_id)
+      .eq("status_id", stageInstance.status_id)
+      .is("acted_by", null)
+      .select("stageinstance_id");
 
     if (updateSiError) {
       console.error("approveTimesheetStage advance error:", describeError(updateSiError));
       return { success: false, error: "Approved this step, but failed to advance to the next one." };
     }
+    if (!advancedRows?.length) {
+      return { success: false, error: "This timesheet changed while you were reviewing it. Refresh and try again." };
+    }
 
-    const { error: instanceError } = await supabase
+    const { data: instanceRows, error: instanceError } = await supabase
       .from("wfk_t_workflowinstance")
       .update({ current_wfs_id: nextStage.wfs_id })
-      .eq("instance_id", stageInstance.instance_id);
+      .eq("instance_id", stageInstance.instance_id)
+      .eq("current_wfs_id", stageInstance.wfs_id)
+      .eq("status_id", pendingStatusId)
+      .select("instance_id");
 
     if (instanceError) {
       console.error("approveTimesheetStage update instance error:", describeError(instanceError));
       return { success: false, error: "Approved this step, but failed to update the request." };
     }
+    if (!instanceRows?.length) {
+      return { success: false, error: "Approved this step, but the request changed before it could advance." };
+    }
   } else {
     // Final stage — this row's terminal state.
-    const { error: updateSiError } = await supabase
+    const { data: approvedRows, error: updateSiError } = await supabase
       .from("wfk_t_stageinstance")
       .update({
         status_id: approvedStatusId,
@@ -2799,21 +2990,35 @@ export async function approveTimesheetStage(stageinstanceId, comments) {
         comments: comments || null,
         is_active: false,
       })
-      .eq("stageinstance_id", stageinstanceId);
+      .eq("stageinstance_id", stageinstanceId)
+      .eq("instance_id", stageInstance.instance_id)
+      .eq("wfs_id", stageInstance.wfs_id)
+      .eq("status_id", stageInstance.status_id)
+      .is("acted_by", null)
+      .select("stageinstance_id");
 
     if (updateSiError) {
       console.error("approveTimesheetStage final update error:", describeError(updateSiError));
       return { success: false, error: "Failed to record approval." };
     }
+    if (!approvedRows?.length) {
+      return { success: false, error: "This timesheet changed while you were reviewing it. Refresh and try again." };
+    }
 
-    const { error: completeError } = await supabase
+    const { data: completedRows, error: completeError } = await supabase
       .from("wfk_t_workflowinstance")
       .update({ status_id: approvedStatusId, completed_at: now })
-      .eq("instance_id", stageInstance.instance_id);
+      .eq("instance_id", stageInstance.instance_id)
+      .eq("current_wfs_id", stageInstance.wfs_id)
+      .eq("status_id", pendingStatusId)
+      .select("instance_id");
 
     if (completeError) {
       console.error("approveTimesheetStage complete instance error:", describeError(completeError));
       return { success: false, error: "Approved this step, but failed to finalize the request." };
+    }
+    if (!completedRows?.length) {
+      return { success: false, error: "Approved this step, but the request changed before it could be finalized." };
     }
   }
 
