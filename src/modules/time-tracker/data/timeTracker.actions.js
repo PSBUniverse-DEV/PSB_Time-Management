@@ -567,9 +567,9 @@ export async function clockOut(logId) {
   const clockOutDate = dateStrInTz(now, APP_TIMEZONE);
   const clockOutTime = timeStrInTz(now, APP_TIMEZONE);
 
-  let rulesByDay;
+  let scheduleConfig;
   try {
-    rulesByDay = await loadScheduleRulesForUser(supabase, userId);
+    scheduleConfig = await loadScheduleRulesForUser(supabase, userId);
   } catch (err) {
     console.error("clockOut schedule error:", err.message);
     return { success: false, error: "Unable to load your work schedule. Please try again." };
@@ -582,7 +582,7 @@ export async function clockOut(logId) {
       clockOutDate,
       clockOutTime,
     },
-    rulesByDay,
+    scheduleConfig,
   );
 
   const { data, error } = await supabase
@@ -791,7 +791,7 @@ async function loadModelDays(supabase, modelId) {
 async function loadUserScheduleModel(supabase, userId) {
   const { data, error } = await supabase
     .from("time_m_userhourstarget")
-    .select("model_id, model:time_s_schedulemodel (model_code, model_name)")
+    .select("model_id, model:time_s_schedulemodel (model_code, model_name, is_flexible)")
     .eq("user_id", userId)
     .eq("is_active", true)
     .order("updated_at", { ascending: false, nullsFirst: false })
@@ -806,17 +806,21 @@ async function loadUserScheduleModel(supabase, userId) {
     modelId: row.model_id,
     modelCode: row.model?.model_code ?? null,
     modelName: row.model?.model_name ?? null,
+    isFlexible: Boolean(row.model?.is_flexible),
     days,
   };
 }
 
 /**
- * The employee's schedule as { [isoWeekday]: day }, for computeLogHours.
- * Empty object = no model / no days → every day is treated as a rest day.
+ * The employee's calculation mode and schedule rules for computeLogHours.
+ * No model / no days means every day is treated as a rest day.
  */
 async function loadScheduleRulesForUser(supabase, userId) {
   const schedule = await loadUserScheduleModel(supabase, userId);
-  return Object.fromEntries((schedule?.days || []).map((day) => [day.dayOfWeek, day]));
+  return {
+    isFlexible: Boolean(schedule?.isFlexible),
+    rulesByDay: Object.fromEntries((schedule?.days || []).map((day) => [day.dayOfWeek, day])),
+  };
 }
 
 // ── Admin Setup: Schedule Models ────────────────────────────
@@ -834,7 +838,7 @@ export async function loadScheduleModels() {
   const [modelsRes, daysRes, assignmentsRes] = await Promise.all([
     supabase
       .from("time_s_schedulemodel")
-      .select("model_id, model_code, model_name, display_order, is_active")
+      .select("model_id, model_code, model_name, display_order, is_active, is_flexible")
       .order("display_order", { ascending: true })
       .order("model_name", { ascending: true }),
     supabase
@@ -872,6 +876,7 @@ export async function loadScheduleModels() {
       model_name: model.model_name,
       display_order: model.display_order,
       is_active: model.is_active,
+      is_flexible: Boolean(model.is_flexible),
       days,
       weekly_hours: computeScheduledWeeklyHours(days),
       employee_count: employeesByModel.get(model.model_id) || 0,
@@ -918,20 +923,20 @@ async function nextScheduleModelCodeAndOrder(supabase) {
  * Create (modelId null) or update a schedule model and its working days.
  *
  * Business Rule:
- * The days sent here are the COMPLETE list of working days — any weekday not
- * included becomes a rest day. Existing day rows are replaced, and every
- * employee on this model gets their weekly_hours_target refreshed so the
- * Summary panel, PDF, and Approvals show the new scheduled hours.
+ * The days sent here are the COMPLETE list of configured working days — any
+ * weekday not included becomes a rest day. Flexible models may have no days;
+ * their employees' individual weekly targets are kept separately.
  *
  * Note: Supabase JS has no multi-statement transaction, so everything is
  * validated BEFORE the first write to keep partial saves unlikely.
  */
-export async function saveScheduleModel({ modelId, modelName, days }) {
+export async function saveScheduleModel({ modelId, modelName, days, isFlexible = false }) {
   const auth = await requireTimeTrackerAdmin();
   if (auth.error) return { success: false, error: auth.error };
   const { userId, supabase } = auth;
 
   const name = String(modelName || "").trim();
+  const flexible = Boolean(isFlexible);
 
   if (!name) return { success: false, error: "Name is required." };
   if (name.length > 50) return { success: false, error: "Name must be 50 characters or less." };
@@ -960,7 +965,7 @@ export async function saveScheduleModel({ modelId, modelName, days }) {
     cleanDays.push(clean);
   }
 
-  if (!cleanDays.length) {
+  if (!cleanDays.length && !flexible) {
     return { success: false, error: "Pick at least one working day." };
   }
 
@@ -995,6 +1000,7 @@ export async function saveScheduleModel({ modelId, modelName, days }) {
       .from("time_s_schedulemodel")
       .update({
         model_name: name,
+        is_flexible: flexible,
         updated_at: now,
         updated_by: userId,
       })
@@ -1020,7 +1026,13 @@ export async function saveScheduleModel({ modelId, modelName, days }) {
 
     const { data, error } = await supabase
       .from("time_s_schedulemodel")
-      .insert({ model_code: next.code, model_name: name, display_order: next.order, created_by: userId })
+      .insert({
+        model_code: next.code,
+        model_name: name,
+        is_flexible: flexible,
+        display_order: next.order,
+        created_by: userId,
+      })
       .select("model_id")
       .single();
 
@@ -1034,13 +1046,11 @@ export async function saveScheduleModel({ modelId, modelName, days }) {
     savedModelId = data.model_id;
   }
 
-  // ── Save the working days ──
-  // The model must never be left without days: employees on it would get
-  // only rest days, so their clock-outs would count as overtime. So days that
-  // stay are updated in place, new days are added, and days no longer worked
-  // are removed LAST. Supabase JS has no transaction; if a step fails, the
-  // model keeps a mix of old and new days (never none) and saving again
-  // finishes it.
+  // ── Save the configured working days ──
+  // Fixed models require at least one day. Flexible models may intentionally
+  // have none; their calculations use clock-in/out rather than these fields.
+  // Days that stay are updated in place, new days are added, and removed days
+  // are deleted LAST so a partial save can be retried.
   let existingDays = [];
   if (modelId) {
     try {
@@ -1105,21 +1115,23 @@ export async function saveScheduleModel({ modelId, modelName, days }) {
     }
   }
 
-  // ── Keep assigned employees' weekly targets in step with the schedule ──
-  const weeklyHours = computeScheduledWeeklyHours(cleanDays);
-  const { error: syncError } = await supabase
-    .from("time_m_userhourstarget")
-    .update({ weekly_hours_target: weeklyHours, updated_at: now, updated_by: userId })
-    .eq("model_id", savedModelId);
+  // Fixed targets follow the schedule. Flexible targets are set per employee
+  // and must not be overwritten when optional schedule details change.
+  if (!flexible) {
+    const weeklyHours = computeScheduledWeeklyHours(cleanDays);
+    const { error: syncError } = await supabase
+      .from("time_m_userhourstarget")
+      .update({ weekly_hours_target: weeklyHours, updated_at: now, updated_by: userId })
+      .eq("model_id", savedModelId);
 
-  if (syncError) {
-    // The model itself saved fine — only the employees' weekly totals are stale.
-    console.error("saveScheduleModel target sync error:", describeError(syncError));
-    return {
-      success: true,
-      modelId: savedModelId,
-      warning: "Model saved, but employees' weekly hours didn't refresh. Save again to retry.",
-    };
+    if (syncError) {
+      console.error("saveScheduleModel target sync error:", describeError(syncError));
+      return {
+        success: true,
+        modelId: savedModelId,
+        warning: "Model saved, but employees' weekly hours didn't refresh. Save again to retry.",
+      };
+    }
   }
 
   return { success: true, modelId: savedModelId };
@@ -1274,19 +1286,18 @@ export async function loadEmployeeHoursTargets() {
  * Assign a schedule model to an employee.
  *
  * Business Rule:
- * The weekly hours target is no longer typed in by hand — it is the model's
- * total scheduled hours. It's stored on the user's row so the Summary panel,
- * PDF, and Approvals keep reading the same column they always have.
+ * Fixed targets are the model's total scheduled hours. Flexible targets are
+ * provided per employee and stored in the same weekly_hours_target column.
  * Creating this row is also what unlocks Clock In for a new employee.
  */
-export async function setUserScheduleModel(targetUserId, modelId) {
+export async function setUserScheduleModel(targetUserId, modelId, flexibleWeeklyHoursTarget) {
   const auth = await requireTimeTrackerAdmin();
   if (auth.error) return { success: false, error: auth.error };
   const { userId, supabase } = auth;
 
   const { data: model, error: modelError } = await supabase
     .from("time_s_schedulemodel")
-    .select("model_id, model_name, is_active")
+    .select("model_id, model_name, is_active, is_flexible")
     .eq("model_id", modelId)
     .maybeSingle();
 
@@ -1304,11 +1315,19 @@ export async function setUserScheduleModel(targetUserId, modelId) {
     console.error("setUserScheduleModel days error:", err.message);
     return { success: false, error: "Unable to load that model's working days." };
   }
-  if (!days.length) {
+  if (!days.length && !model.is_flexible) {
     return { success: false, error: `"${model.model_name}" has no working days yet. Set them up in Schedule Models.` };
   }
 
-  const weeklyHours = computeScheduledWeeklyHours(days);
+  let weeklyHours;
+  if (model.is_flexible) {
+    weeklyHours = Number(flexibleWeeklyHoursTarget);
+    if (!Number.isFinite(weeklyHours) || weeklyHours <= 0) {
+      return { success: false, error: "Enter a positive weekly-hours target for this employee before assigning the Flexible model." };
+    }
+  } else {
+    weeklyHours = computeScheduledWeeklyHours(days);
+  }
   const now = new Date().toISOString();
 
   const { data: existingRows, error: lookupError } = await supabase
@@ -1539,9 +1558,9 @@ export async function saveTimeLogEntry({ logId, clockInDate, clockOutDate, clock
   let overtimeHours = 0;
 
   if (hasClockOut) {
-    let rulesByDay;
+    let scheduleConfig;
     try {
-      rulesByDay = await loadScheduleRulesForUser(supabase, userId);
+      scheduleConfig = await loadScheduleRulesForUser(supabase, userId);
     } catch (err) {
       console.error("saveTimeLogEntry schedule error:", err.message);
       return {
@@ -1559,7 +1578,7 @@ export async function saveTimeLogEntry({ logId, clockInDate, clockOutDate, clock
         clockOutDate,
         clockOutTime: `${clockOutTime}:00`,
       },
-      rulesByDay,
+      scheduleConfig,
     );
 
     // Check the raw span, not the net hours: net is clamped at 0.
@@ -1655,9 +1674,9 @@ export async function recalculateWeekHours({ weekStartDate, targetUserId }) {
  * @returns {Promise<{success:boolean, updated?:number, error?:string}>}
  */
 async function applyCurrentScheduleToWeek(supabase, userId, weekStart, weekEnd) {
-  let rulesByDay;
+  let scheduleConfig;
   try {
-    rulesByDay = await loadScheduleRulesForUser(supabase, userId);
+    scheduleConfig = await loadScheduleRulesForUser(supabase, userId);
   } catch (err) {
     console.error("Week-hour recalculation schedule error:", err.message);
     return { success: false, error: "Unable to load the work schedule. Hours were not recalculated." };
@@ -1687,7 +1706,7 @@ async function applyCurrentScheduleToWeek(supabase, userId, weekStart, weekEnd) 
         clockOutDate: log.clock_out_date,
         clockOutTime: log.clock_out_time,
       },
-      rulesByDay,
+      scheduleConfig,
     );
     if (hours.grossHours < 0) continue;
     if (Number(log.total_hours) === hours.totalHours && Number(log.overtime_hours) === hours.overtimeHours) continue;
@@ -1963,7 +1982,13 @@ export async function submitTimesheet({ weekStartDate, weekEndDate, remarks, tar
     // Same shape as loadUserScheduleModel, so the Summary's Work Schedule card
     // can show a frozen week exactly as it was submitted.
     snapshotSchedule = model
-      ? { modelId: model.modelId, modelCode: model.modelCode, modelName: model.modelName, days: model.days || [] }
+      ? {
+          modelId: model.modelId,
+          modelCode: model.modelCode,
+          modelName: model.modelName,
+          isFlexible: model.isFlexible,
+          days: model.days || [],
+        }
       : null;
   } catch (err) {
     console.error("submitTimesheet schedule snapshot error:", err.message);
