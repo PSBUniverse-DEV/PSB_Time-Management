@@ -19,6 +19,7 @@ import {
   StatusBadge,
   TableZ,
   toastError,
+  toastInfo,
   toastSuccess,
   toastWarning,
 } from "@/shared/components/ui";
@@ -549,8 +550,14 @@ function useLogsPage(initialData, permissions) {
       const recalc = await recalculateWeekHoursAction({ weekStartDate: weekStart });
       if (!recalc?.success) {
         toastError(recalc?.error || "Unable to recalculate this week's hours.", "Time Logs");
+      } else if (recalc.locked) {
+        toastWarning("This week's timesheet is pending or approved, so its hours cannot be recalculated.", "Time Logs");
       } else if (recalc.updated > 0) {
         toastSuccess(`Recalculated hours for ${recalc.updated} log(s).`, "Time Logs");
+      } else if (recalc.checked > 0) {
+        toastInfo("This week's logged hours already match the assigned schedule.", "Time Logs");
+      } else {
+        toastInfo("No clocked-out logs were found for this week.", "Time Logs");
       }
 
       const [data, status] = await Promise.all([
@@ -3801,8 +3808,14 @@ function useManagedEmployeeWeek(employeeId) {
         });
         if (!recalc?.success) {
           toastError(recalc?.error || "Unable to recalculate this week's hours.", "Manage Time");
+        } else if (recalc.locked) {
+          toastWarning("This week's timesheet is pending or approved, so its hours cannot be recalculated.", "Manage Time");
         } else if (recalc.updated > 0) {
           toastSuccess(`Recalculated hours for ${recalc.updated} log(s).`, "Manage Time");
+        } else if (recalc.checked > 0) {
+          toastInfo("This week's logged hours already match the assigned schedule.", "Manage Time");
+        } else {
+          toastInfo("No clocked-out logs were found for this week.", "Manage Time");
         }
       }
       await Promise.all([loadWeek(), refreshMissedWeeks()]);

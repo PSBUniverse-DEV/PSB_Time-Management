@@ -1771,7 +1771,7 @@ export async function saveTimeLogEntry({ logId, clockInDate, clockOutDate, clock
  * @param {Object} params
  * @param {string} params.weekStartDate - any "YYYY-MM-DD" inside the week; the Monday–Sunday week is worked out here.
  * @param {number} [params.targetUserId] - admin only, the employee whose week this is ("Manage Time For…").
- * @returns {Promise<{success:boolean, updated?:number, locked?:boolean, error?:string}>}
+ * @returns {Promise<{success:boolean, updated?:number, checked?:number, locked?:boolean, error?:string}>}
  */
 export async function recalculateWeekHours({ weekStartDate, targetUserId }) {
   const subject = await resolveTimeSubject(targetUserId);
@@ -1826,6 +1826,7 @@ async function applyCurrentScheduleToWeek(supabase, userId, weekStart, weekEnd) 
   }
 
   let updated = 0;
+  let checked = 0;
   for (const log of logs || []) {
     // Open sessions have no hours yet.
     if (!log.clock_out_date || !log.clock_out_time) continue;
@@ -1840,22 +1841,33 @@ async function applyCurrentScheduleToWeek(supabase, userId, weekStart, weekEnd) 
       scheduleConfig,
     );
     if (hours.grossHours < 0) continue;
+    checked += 1;
     if (Number(log.total_hours) === hours.totalHours && Number(log.overtime_hours) === hours.overtimeHours) continue;
 
-    const { error } = await supabase
+    const { data: updatedLog, error } = await supabase
       .from("time_t_logs")
       .update({ total_hours: hours.totalHours, overtime_hours: hours.overtimeHours })
       .eq("log_id", log.log_id)
-      .eq("user_id", userId);
+      .eq("user_id", userId)
+      .select("log_id, total_hours, overtime_hours")
+      .single();
 
     if (error) {
       console.error("Week-hour recalculation update error:", describeError(error));
       return { success: false, updated, error: "Some hours could not be recalculated. Please try again." };
     }
+    if (
+      !updatedLog ||
+      Number(updatedLog.total_hours) !== hours.totalHours ||
+      Number(updatedLog.overtime_hours) !== hours.overtimeHours
+    ) {
+      console.error("Week-hour recalculation verification error:", log.log_id);
+      return { success: false, updated, error: "Recalculated hours could not be verified. Please refresh and try again." };
+    }
     updated += 1;
   }
 
-  return { success: true, updated };
+  return { success: true, updated, checked };
 }
 
 const WORKFLOW_STATUS_PENDING = "Pending";
