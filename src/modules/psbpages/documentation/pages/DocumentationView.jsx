@@ -411,12 +411,12 @@ export default function DocumentationView({
               <span className={styles.breadcrumbSep}>/</span>
               <span>{section.title}</span>
             </div>
+            {appearance === "guide" && (
+              <div className={styles.guideTopicNav}>
+                <ContentToc headings={headings.filter((heading) => heading.level === 2)} contentRef={contentRef} />
+              </div>
+            )}
             <div className={styles.contentRow}>
-              {appearance === "guide" && (
-                <div className={styles.guideTopicNav}>
-                  <ContentToc headings={headings.filter((heading) => heading.level === 2)} contentRef={contentRef} />
-                </div>
-              )}
               <article className={styles.article}>
                 {appearance === "guide"
                   ? <GuideArticle
