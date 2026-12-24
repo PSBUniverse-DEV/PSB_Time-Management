@@ -166,18 +166,90 @@ function markdownToHtml(md) {
   return out.join("\n");
 }
 
+function GuideMarkerError({ message }) {
+  return (
+    <div className={styles.guideMarkerError} role="alert">
+      <strong>Guide preview error:</strong> {message}
+    </div>
+  );
+}
+
+function GuideArticle({ content, html, guidePreviewComponent, guidePreviewIds }) {
+  const GuidePreview = guidePreviewComponent;
+  const previewIds = guidePreviewIds;
+  const blocks = [];
+  let markdownLines = [];
+  let inFence = false;
+
+  const flushMarkdown = (key) => {
+    if (markdownLines.length === 0) return;
+    const fragment = markdownLines.join("\n");
+    markdownLines = [];
+    if (!fragment.trim()) return;
+    blocks.push(
+      <div key={key} dangerouslySetInnerHTML={{ __html: markdownToHtml(fragment) }} />,
+    );
+  };
+
+  const lines = (content || "").split("\n");
+  for (let i = 0; i < lines.length; i++) {
+    const trimmed = lines[i].trim();
+
+    if (/^```/.test(trimmed)) {
+      inFence = !inFence;
+      markdownLines.push(lines[i]);
+      continue;
+    }
+    if (inFence) {
+      markdownLines.push(lines[i]);
+      continue;
+    }
+
+    if (/^:::guide-control\b/.test(trimmed)) {
+      flushMarkdown(`markdown-${i}`);
+      const match = trimmed.match(/^:::guide-control\s+([a-z0-9-]+)\s*$/);
+      if (!match) {
+        blocks.push(<GuideMarkerError key={`marker-error-${i}`} message="Malformed guide-control marker." />);
+        continue;
+      }
+
+      let closingIndex = i + 1;
+      while (closingIndex < lines.length && lines[closingIndex].trim() !== ":::") closingIndex++;
+      if (closingIndex >= lines.length) {
+        blocks.push(<GuideMarkerError key={`marker-error-${i}`} message={`The ${match[1]} preview is missing its closing ::: line.`} />);
+        i = lines.length;
+        continue;
+      }
+
+      if (!GuidePreview || !previewIds?.has(match[1])) {
+        blocks.push(<GuideMarkerError key={`marker-error-${i}`} message={`Unknown guide-control preview "${match[1]}".`} />);
+      } else {
+        blocks.push(<GuidePreview key={`preview-${i}-${match[1]}`} previewId={match[1]} />);
+      }
+      i = closingIndex;
+      continue;
+    }
+
+    markdownLines.push(lines[i]);
+  }
+
+  flushMarkdown("markdown-end");
+  if (blocks.length === 0) return <div dangerouslySetInnerHTML={{ __html: html }} />;
+  return <>{blocks}</>;
+}
+
 // ---------------------------------------------------------------------------
 // Sidebar
 // ---------------------------------------------------------------------------
 
-function Sidebar({ manifest, activeSection, onSelect, collapsed, onToggle }) {
+function Sidebar({ manifest, activeSection, onSelect, collapsed, onToggle, title = "Documentation" }) {
   return (
     <aside className={`${styles.sidebar} ${collapsed ? styles.sidebarCollapsed : ""}`}>
       <div className={styles.sidebarHeader}>
         <button className={styles.collapseBtn} onClick={onToggle} title={collapsed ? "Expand" : "Collapse"}>
           <AppIcon icon={collapsed ? "chevron-right" : "chevron-left"} />
         </button>
-        {!collapsed && <span className={styles.sidebarTitle}>Documentation</span>}
+        {!collapsed && <span className={styles.sidebarTitle}>{title}</span>}
       </div>
       {!collapsed && (
         <nav className={styles.sidebarNav}>
@@ -288,7 +360,14 @@ function SectionNav({ manifest, activeSectionId, onSelect }) {
 // Main view
 // ---------------------------------------------------------------------------
 
-export default function DocumentationView({ manifest, initialSection }) {
+export default function DocumentationView({
+  manifest,
+  initialSection,
+  title = "Documentation",
+  appearance = "standard",
+  guidePreviewComponent,
+  guidePreviewIds,
+}) {
   const [section, setSection] = useState(initialSection);
   const [loading, setLoading] = useState(false);
   const [collapsed, setCollapsed] = useState(false);
@@ -310,13 +389,14 @@ export default function DocumentationView({ manifest, initialSection }) {
   const html = useMemo(() => markdownToHtml(section?.content), [section?.content]);
 
   return (
-    <div className={styles.shell}>
+    <div className={`${styles.shell} ${appearance === "guide" ? styles.guideShell : ""}`}>
       <Sidebar
         manifest={manifest}
         activeSection={section?.id}
         onSelect={handleSelect}
         collapsed={collapsed}
         onToggle={() => setCollapsed((c) => !c)}
+        title={title}
       />
       <main className={styles.main} ref={contentRef}>
         {loading ? (
@@ -332,11 +412,22 @@ export default function DocumentationView({ manifest, initialSection }) {
               <span>{section.title}</span>
             </div>
             <div className={styles.contentRow}>
-              <article
-                className={styles.article}
-                dangerouslySetInnerHTML={{ __html: html }}
-              />
-              <ContentToc headings={headings} contentRef={contentRef} />
+              {appearance === "guide" && (
+                <div className={styles.guideTopicNav}>
+                  <ContentToc headings={headings.filter((heading) => heading.level === 2)} contentRef={contentRef} />
+                </div>
+              )}
+              <article className={styles.article}>
+                {appearance === "guide"
+                  ? <GuideArticle
+                      content={section?.content}
+                      html={html}
+                      guidePreviewComponent={guidePreviewComponent}
+                      guidePreviewIds={guidePreviewIds}
+                    />
+                  : <div dangerouslySetInnerHTML={{ __html: html }} />}
+              </article>
+              {appearance !== "guide" && <ContentToc headings={headings} contentRef={contentRef} />}
             </div>
             <SectionNav manifest={manifest} activeSectionId={section.id} onSelect={handleSelect} />
           </>

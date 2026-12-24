@@ -65,6 +65,7 @@ const timeTrackerModule = {
   order: 200,                         // ← adjust to control sidebar position
   routes: [
     { path: "/time-tracker", page: "TimeTrackerPage" },
+    { path: "/time-tracker/user-guide", page: "TimeTrackerUserGuidePage" },
   ],
 };
 

@@ -483,6 +483,275 @@ h4.subheading { font-size: 15px; }
   to { transform: rotate(360deg); }
 }
 
+/* Guide presentation */
+.guideShell {
+  background: linear-gradient(145deg, #f3f8fc 0%, #eaf2f8 100%);
+}
+
+.guideShell > .sidebar {
+  display: none;
+}
+
+.guideShell > .main {
+  display: grid;
+  grid-template-columns: minmax(220px, 260px) minmax(0, 1fr);
+  grid-template-areas:
+    "breadcrumb breadcrumb"
+    "topics article"
+    "footer footer";
+  align-items: start;
+  gap: 24px 40px;
+  width: 100%;
+  padding: 28px 40px 48px;
+  overflow-y: auto;
+}
+
+.guideShell .breadcrumb {
+  grid-area: breadcrumb;
+  width: 100%;
+  max-width: none;
+  margin: 0;
+}
+
+.guideShell .guideTopicNav {
+  grid-area: topics;
+  position: sticky;
+  top: 0;
+}
+
+.guideShell .contentRow {
+  grid-area: article;
+  display: block;
+  min-width: 0;
+  width: 100%;
+}
+
+.guideShell .sectionNav {
+  grid-area: footer;
+  width: 100%;
+}
+
+.guideShell .guideTopicNav .toc {
+  position: static;
+  display: block !important;
+  width: 100%;
+  min-width: 0;
+  max-height: calc(100vh - 140px);
+  padding: 16px 12px;
+  border: 1px solid #dbe7ef;
+  border-radius: 14px;
+  background: rgba(255, 255, 255, 0.82);
+  box-shadow: 0 8px 24px rgba(16, 39, 54, 0.05);
+}
+
+.guideShell .tocTitle {
+  padding: 0 8px 10px;
+  margin-bottom: 8px;
+  border-bottom: 1px solid #dbe7ef;
+  color: #245773;
+  font-size: 12px;
+}
+
+.guideShell .tocList {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.guideShell .tocList li {
+  margin: 0;
+}
+
+.guideShell .tocLink {
+  display: block;
+  padding: 7px 8px;
+  border: 1px solid transparent;
+  border-radius: 7px;
+  color: #4a7290;
+  line-height: 1.35;
+}
+
+.guideShell .tocLink:hover {
+  border-color: #dce8f1;
+  background: #edf5fa;
+  color: #122e44;
+}
+
+.guideShell .article {
+  max-width: 820px;
+  min-width: 0;
+  padding: clamp(24px, 5vw, 52px);
+  border: 1px solid #dbe7ef;
+  border-radius: 18px;
+  background: #fff;
+  box-shadow: 0 10px 32px rgba(16, 39, 54, 0.07);
+  color: var(--psb-text, #173348);
+  font-size: 15px;
+  line-height: 1.72;
+}
+
+.guideShell .article > h1.heading,
+.guideShell .article > div > h1.heading {
+  margin: 0 0 18px;
+  padding: 26px 28px;
+  border-radius: 14px;
+  background: linear-gradient(135deg, #174c68 0%, #1e6fa8 100%);
+  color: #fff;
+  font-size: clamp(36px, 5vw, 52px);
+  line-height: 1.04;
+  letter-spacing: -0.035em;
+}
+
+.guideShell .article h2.heading {
+  margin-top: 44px;
+  padding: 14px 16px;
+  border-left: 4px solid #2b89b8;
+  border-radius: 8px;
+  background: #eef6fb;
+  color: #174c68;
+  scroll-margin-top: 20px;
+}
+
+.guideShell .article h3.subheading {
+  margin-top: 30px;
+  padding: 10px 14px;
+  border: 1px solid #dce8f1;
+  border-radius: 8px;
+  background: #f8fbfd;
+  color: #1b5d82;
+  scroll-margin-top: 20px;
+}
+
+.guideShell .article ol.list {
+  counter-reset: guide-step;
+  display: grid;
+  gap: 10px;
+  list-style: none;
+  padding: 0;
+}
+
+.guideShell .article ol.list li {
+  position: relative;
+  counter-increment: guide-step;
+  min-height: 34px;
+  padding: 7px 12px 7px 48px;
+  border: 1px solid #edf2f6;
+  border-radius: 9px;
+  background: #fbfdff;
+}
+
+.guideShell .article ol.list li::before {
+  content: counter(guide-step);
+  position: absolute;
+  left: 10px;
+  top: 7px;
+  display: grid;
+  width: 26px;
+  height: 26px;
+  place-items: center;
+  border-radius: 50%;
+  background: #1e6fa8;
+  color: #fff;
+  font-size: 12px;
+  font-weight: 700;
+  line-height: 1;
+}
+
+.guideShell .guidePreview {
+  margin: 14px 0 20px;
+  overflow: hidden;
+  border: 1px solid #d4e2ec;
+  border-radius: 12px;
+  background: #f8fbfd;
+  box-shadow: 0 4px 12px rgba(16, 39, 54, 0.04);
+}
+
+.guideShell .guidePreviewLabel {
+  padding: 7px 12px;
+  border-bottom: 1px solid #d5e3ec;
+  background: #edf5fa;
+  color: #5a7a91;
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+
+.guideShell .guidePreviewCanvas {
+  display: grid;
+  gap: 10px;
+  padding: 14px;
+}
+
+.guideShell .guidePreviewCanvas input,
+.guideShell .guidePreviewCanvas select,
+.guideShell .guidePreviewCanvas textarea {
+  min-width: 0;
+  border: 1px solid #cbd5e1;
+  border-radius: 6px;
+  background: #fff;
+  color: #334e63;
+  padding: 7px 9px;
+}
+
+.guideShell .guidePreviewCanvas button {
+  border: 1px solid #cbd5e1;
+  border-radius: 6px;
+  background: #fff;
+  color: #334e63;
+  padding: 7px 10px;
+  font-weight: 600;
+}
+
+.guideShell .guidePreviewGrid,
+.guideShell .guidePreviewToolbar,
+.guideShell .guidePreviewActions,
+.guideShell .guidePreviewTabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+}
+
+.guideShell .guidePreviewGrid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+}
+
+.guideShell .guidePreviewField {
+  display: grid;
+  gap: 4px;
+  color: #64748b;
+  font-size: 12px;
+  font-weight: 700;
+}
+
+.guideShell .guidePreviewCard {
+  display: grid;
+  gap: 8px;
+  padding: 12px;
+  border: 1px solid #dbe7ef;
+  border-radius: 8px;
+  background: #fff;
+}
+
+.guideShell .guidePreviewNote {
+  color: #64748b;
+  font-size: 12px;
+}
+
+.guideShell .guideMarkerError {
+  margin: 12px 0;
+  padding: 12px 14px;
+  border: 1px solid #edb8b8;
+  border-radius: 8px;
+  background: #fff5f5;
+  color: #8b2d2d;
+}
+
 /* =======================================================================
    Responsive
    ======================================================================= */
@@ -503,4 +772,46 @@ h4.subheading { font-size: 15px; }
   }
   .contentRow { flex-direction: column; }
   .toc { display: none !important; }
+}
+
+@media (max-width: 980px) {
+  .guideShell > .main {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-areas:
+      "breadcrumb"
+      "topics"
+      "article"
+      "footer";
+  }
+  .guideShell .guideTopicNav {
+    position: static;
+  }
+  .guideShell .guideTopicNav .toc {
+    max-height: none;
+  }
+  .guideShell .tocList {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 180px), 1fr));
+  }
+  .guideShell .article {
+    max-width: none;
+  }
+}
+
+@media (max-width: 768px) {
+  .guideShell > .main {
+    padding: 18px 14px 28px;
+  }
+  .guideShell .guideTopicNav .toc {
+    padding: 12px;
+  }
+  .guideShell .article {
+    padding: 24px 18px;
+    border-radius: 14px;
+  }
+  .guideShell .article > h1.heading,
+  .guideShell .article > div > h1.heading {
+    padding: 22px 20px;
+    font-size: 34px;
+  }
 }
